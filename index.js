@@ -73,18 +73,18 @@ const INJECT_TEXT =
   '不得模仿；从本步起一律用中文思考。最终回复的语言仍跟随用户提问语言。'
 
 /**
- * 每步刷新的运行时上下文提醒。
+ * 运行时上下文提醒（通道 2）。
  *
- * 为什么不只靠系统提示词分区：runtime context 快照是**每一步重新渲染、贴在用户
- * 轮次一侧**的消息（`Current runtime context…`），比固定在系统提示词末尾的分区
- * 离当步生成更近，对「延续历史英文风格」这股惯性更管用。
+ * 设计意图：runtime context 快照贴在用户轮次一侧，理论上离当步生成更近。
  *
- * 2026-10-23 A/B 实测（同一条被污染会话，按字符加权覆盖率）：
- *   未注入 0.022 → 变体 A（长句+快照末尾）0.215 → 变体 B（短句+置顶）0.166。
- *   A/B 差距小于任务内容噪声，且都远好于未注入；最终采用 A 的完整措辞
- *   （含代码/公式豁免与回答语言条款，保护回答正确性）与末尾位置。
- *   对被污染的长会话，提示词通道收益到此见顶，剩余失效属模型能力边界，
- *   此时静默展示英文原文，不做任何兜底或提示。
+ * 但要注意两点（审查后修正）：
+ *   1. 宿主对 sections 做深比较，**相同贡献不会追加新快照**。本提醒文本固定不变，
+ *      因此「每步重新求值」不等于「每步新增一条靠近生成的提醒」；是否重投影
+ *      取决于宿主其他动态贡献是否变化。这不是插件能保证的行为。
+ *   2. 尚无可靠受控实验隔离本通道的边际收益：历史对照混合了措辞、位置、
+ *      任务类型与会话阶段，不能据此断言「收益已证明」或「通道到此见顶」。
+ *
+ * 因此默认关闭（见 lib/policy.js 的 DEFAULT_RUNTIME_CONTEXT），保留实现与开关供实验。
  */
 const CONTEXT_TEXT =
   '[language-requirement] 本会话的思考语言要求仍然生效：thinking / reasoning 全程用简体中文书写，' +
@@ -98,29 +98,11 @@ const TOOL_NAME = 'chthink_report'
  * 注入在场探针。两条通道的文本都以它开头；runtime context 快照落在
  * user/message 侧，所以只扫 system/message 就等价于「主通道装配过」。
  */
-const INJECT_PROBE = '[language-requirement]'
-
 /**
- * 判定某条路由「遵循/不遵循」所需的最少会话数。
- * 低于它只报 inconclusive，不进拉黑候选——凭 1–2 个会话拉黑一个模型是误判，
- * 尤其模型 id 会改名、历史样本可能来自旧配置。
+ * 判定某条路由「遵循/不遵循」所需的最少 reasoning 块数。
+ * 低于它只报 inconclusive，不进拉黑候选——凭 1–2 块拉黑一个模型是误判。
  */
 const MIN_ROUTE_SAMPLES = 3
-
-/**
- * 该会话是否真的装配出过含注入的系统提示词。
- *
- * 为什么必须分开统计：加权覆盖率把「注入之前的历史样本」和「注入之后但不遵循」
- * 混成一个数。本机实测 kimi 注入在场 31.1%、qfmodel 注入在场 59.7%，而它们的
- * 加权总值分别只有 3.7% / 40.8% —— 不区分就会把「没注入过」误判成「不遵循」。
- */
-function sessionWasInjected(events) {
-  for (const event of events) {
-    if (!event || typeof event !== 'object' || event.type !== 'system/message') continue
-    if (JSON.stringify(event).includes(INJECT_PROBE)) return true
-  }
-  return false
-}
 
 /** 单条错误原因进返回值前截断，避免把栈或超长路径塞进上下文。 */
 function errorMessage(error, max = 200) {
@@ -216,9 +198,20 @@ export function apply(ctx, rawConfig = {}) {
     name: SECTION_NAME,
     order: SECTION_ORDER,
     // 空字符串会被 renderPrompt 过滤掉，黑名单命中时等于「没有这个分区」。
+    //
+    // 路由判定优先级：本次装配上下文的 variables（当前请求真实模型）> routeCache
+    // > Agent.options。不能用「只看旧缓存」的 resolveRoute——那样从黑名单模型切回
+    // 正常模型时，缓存还是旧值，section 会先返回空文本，漏一个请求。
     text: (context) => {
-      const agent = context && typeof context === 'object' ? (context.agent ?? context.scope) : undefined
-      return matchesBlacklist(resolveRoute(agent), blacklist) ? '' : INJECT_TEXT
+      const ctxObj = context && typeof context === 'object' ? context : {}
+      const vars = ctxObj.variables && typeof ctxObj.variables === 'object' ? ctxObj.variables : {}
+      let route = null
+      if (typeof vars.model === 'string' && vars.model) {
+        route = { provider: typeof vars.provider === 'string' ? vars.provider : '', model: vars.model }
+      } else {
+        route = resolveRoute(ctxObj.agent ?? ctxObj.scope)
+      }
+      return matchesBlacklist(route, blacklist) ? '' : INJECT_TEXT
     },
     interpolate: false,
   })
@@ -237,8 +230,15 @@ export function apply(ctx, rawConfig = {}) {
       name: CONTEXT_NAME,
       order: CONTEXT_ORDER,
       text: (context) => {
-        const agent = context && typeof context === 'object' ? (context.agent ?? context.scope) : undefined
-        return matchesBlacklist(resolveRoute(agent), blacklist) ? '' : CONTEXT_TEXT
+        const ctxObj = context && typeof context === 'object' ? context : {}
+        const vars = ctxObj.variables && typeof ctxObj.variables === 'object' ? ctxObj.variables : {}
+        let route = null
+        if (typeof vars.model === 'string' && vars.model) {
+          route = { provider: typeof vars.provider === 'string' ? vars.provider : '', model: vars.model }
+        } else {
+          route = resolveRoute(ctxObj.agent ?? ctxObj.scope)
+        }
+        return matchesBlacklist(route, blacklist) ? '' : CONTEXT_TEXT
       },
       interpolate: false,
     })
@@ -308,9 +308,24 @@ export function apply(ctx, rawConfig = {}) {
         }
       }
 
-      const list = Array.isArray(records) ? records.slice(0, limit) : []
+      // 最小形状校验：宿主 API 返回结构若变化，明确报错，别静默当「0 个会话 / 无 thinking」。
+      if (!Array.isArray(records)) {
+        return {
+          ok: false,
+          result: `sessionQuery.listSessions 返回了非数组（${typeof records}），无法统计；宿主 API 形状可能已变化。`,
+          threshold,
+          logFile: writeLog ? logFile : null,
+        }
+      }
+
+      const list = records.slice(0, limit)
       const sessions = []
       const unreadableDetails = []
+      // 按路由聚合（块级）：每条的 blocks 只收自己那几个 reasoning 块
+      const byRoute = new Map()
+      // 全部块的 chineseRatio，用于「典型一段思考」的总体均值
+      const blockRatios = []
+      let totalBlocks = 0
       let totalChars = 0
       let totalCjk = 0
       let totalHan = 0
@@ -330,99 +345,132 @@ export function apply(ctx, rawConfig = {}) {
           continue
         }
 
+        // 快照形状校验：缺 events 不能当「无 thinking」，那会掩盖 API 变化。
+        if (!snapshot || typeof snapshot !== 'object' || !Array.isArray(snapshot.events)) {
+          unreadableDetails.push({
+            sessionId,
+            reason: 'readSession 返回缺少 events 数组（宿主 API 形状可能已变化）',
+          })
+          continue
+        }
+
         // 子会话/分支会重放父会话历史；只统计本会话自己的事件。
-        const inheritedRaw = Number(snapshot && typeof snapshot === 'object' ? snapshot.inheritedEventCount : 0)
+        const inheritedRaw = Number(snapshot.inheritedEventCount)
         const inherited = Number.isFinite(inheritedRaw) && inheritedRaw > 0 ? Math.trunc(inheritedRaw) : 0
-        const events = Array.isArray(snapshot && snapshot.events) ? snapshot.events : []
+        const events = snapshot.events
         const ownEvents = inherited > 0 ? events.slice(inherited) : events
 
         const thinking = collectThinking(ownEvents)
-        const stats = analyseCoverage(thinking.text)
-        const injected = sessionWasInjected(ownEvents)
 
+        // 逐 block 分类：每个 reasoning 块单独算比例，再按各自路由聚合。
+        // 不合并全文——合并会改变分类本身（三块各只有一个英文词，拼起来会触发三连词），
+        // 也会让块级均值与全文比值不一致。
+        const blocks = []
+        for (const block of thinking.blocks) {
+          if (!block.model) continue
+          const stats = analyseCoverage(block.text)
+          if (stats.chars < 10) continue
+          blocks.push({
+            provider: block.provider || '(unknown)',
+            model: block.model,
+            sectionInjected: block.sectionInjected,
+            contextInjected: block.contextInjected,
+            stats,
+          })
+        }
+
+        if (blocks.length === 0) continue
+
+        // 会话级汇总：仍给一个「全文比例」供参考，但明确它不等于块级判定。
+        const mergedText = thinking.blocks.map((b) => b.text).join('\n\n')
+        const merged = analyseCoverage(mergedText)
+
+        const firstBlock = blocks[0]
         sessions.push({
           sessionId,
           cwd: typeof header.cwd === 'string' ? header.cwd : null,
-          provider: thinking.provider,
-          model: thinking.model,
-          injected,
-          segments: thinking.segments,
-          chars: stats.chars,
-          cjk: stats.cjk,
-          coverage: stats.coverage,
-          // v3：汉字/(汉字+英文句子)，标识符不参与判定；failed 由它决定
-          hanChars: stats.hanChars,
-          englishChars: stats.englishChars,
-          identifierChars: stats.identifierChars,
-          englishSegments: stats.englishSegments,
-          chineseRatio: stats.chineseRatio,
-          englishSentenceRatio: stats.englishSentenceRatio,
-          identifierRatio: stats.identifierRatio,
-          failed: stats.chineseRatio !== null && stats.chineseRatio < threshold,
+          // 会话可能有多个模型；这里给首个 reasoning 块的路由，多路由见 blocksByRoute
+          provider: firstBlock.provider,
+          model: firstBlock.model,
+          routes: [...new Set(blocks.map((b) => `${b.provider}/${b.model}`))],
+          segments: blocks.length,
+          // 会话内部按字符加权（供参考），判定请用 models[].meanChineseRatio（块级均值）
+          chars: merged.chars,
+          cjk: merged.cjk,
+          coverage: merged.coverage,
+          hanChars: merged.hanChars,
+          englishChars: merged.englishChars,
+          identifierChars: merged.identifierChars,
+          chineseRatio: merged.chineseRatio,
           lastAt: thinking.lastAt > 0 ? new Date(thinking.lastAt).toISOString() : null,
         })
 
-        totalChars += stats.chars
-        totalCjk += stats.cjk
-        totalHan += stats.hanChars
-        totalEnglish += stats.englishChars
-        totalIdentifier += stats.identifierChars
+        totalChars += merged.chars
+        totalCjk += merged.cjk
+        totalHan += merged.hanChars
+        totalEnglish += merged.englishChars
+        totalIdentifier += merged.identifierChars
+        totalBlocks += blocks.length
+        blockRatios.push(...blocks.map((b) => b.stats.chineseRatio).filter((v) => v !== null))
+
+        // 按路由聚合（块级）：每条路由只收自己那几个 block。
+        for (const block of blocks) {
+          const route = `${block.provider}/${block.model}`
+          const group = byRoute.get(route) ?? {
+            route,
+            provider: block.provider,
+            model: block.model,
+            blocks: 0,
+            injectedBlocks: 0,
+            allRatios: [],
+            injectedRatios: [],
+            sessions: new Set(),
+          }
+          group.blocks += 1
+          group.sessions.add(sessionId)
+          if (block.stats.chineseRatio !== null) group.allRatios.push(block.stats.chineseRatio)
+          // 两条通道任一在场即算「注入在场」，与插件实际注入条件一致
+          const injectedNow = block.sectionInjected || block.contextInjected
+          if (injectedNow) {
+            group.injectedBlocks += 1
+            if (block.stats.chineseRatio !== null) group.injectedRatios.push(block.stats.chineseRatio)
+          }
+          byRoute.set(route, group)
+        }
       }
 
       const withThinking = sessions.filter((entry) => entry.segments > 0)
-      const failedSessions = withThinking.filter((entry) => entry.failed)
       const overallCoverage = totalChars === 0 ? null : round4(totalCjk / totalChars)
       const judgedChars = totalHan + totalEnglish
       const overallChineseRatio = judgedChars === 0 ? null : round4(totalHan / judgedChars)
       const overallEnglishSentenceRatio = totalChars === 0 ? null : round4(totalEnglish / totalChars)
       const overallIdentifierRatio = totalChars === 0 ? null : round4(totalIdentifier / totalChars)
-
-      // 按模型聚合。判定一律用**会话均值**而非加权：加权会被少数超长英文段主导，
-      // 本机实测 qfmodel 加权 0.408 / 会话均值 0.597，spark-x2.6 加权 0.237 /
-      // 均值 0.538 —— 用加权会误判成失效并误拉黑。会话均值才代表典型体验。
-      const byRoute = new Map()
-      for (const entry of withThinking) {
-        if (entry.chineseRatio === null) continue
-        const provider = typeof entry.provider === 'string' && entry.provider ? entry.provider : '(unknown)'
-        const model = typeof entry.model === 'string' && entry.model ? entry.model : '(unknown)'
-        const route = `${provider}/${model}`
-        const group = byRoute.get(route) ?? {
-          route,
-          provider,
-          model,
-          sessions: 0,
-          injectedSessions: 0,
-          ratios: [],
-          injectedRatios: [],
-          segments: 0,
-        }
-        group.sessions += 1
-        group.segments += entry.segments
-        group.ratios.push(entry.chineseRatio)
-        if (entry.injected) {
-          group.injectedSessions += 1
-          group.injectedRatios.push(entry.chineseRatio)
-        }
-        byRoute.set(route, group)
-      }
+      const overallBlockMean = blockRatios.length === 0 ? null : round4(blockRatios.reduce((a, b) => a + b, 0) / blockRatios.length)
 
       const meanOf = (values) =>
         values.length === 0 ? null : round4(values.reduce((a, b) => a + b, 0) / values.length)
 
+      // 判定单位 = 「典型一段思考」：块级比例取算术均值。
+      // 不用全文加权（会被少数超长英文段主导），也不用会话均值（会话内仍含加权）。
       const models = []
       for (const group of byRoute.values()) {
-        // 只用「注入在场」的会话判定遵循度：没注入过的会话不能算模型不遵循。
-        const judged = group.injectedRatios.length > 0 ? group.injectedRatios : group.ratios
+        const hasInjected = group.injectedRatios.length > 0
+        // 只在「注入确实在场」的块上判定；没有这类块时结论必须是 unknown，
+        // 不能拿从未注入的样本说模型不遵循。
+        const judged = hasInjected ? group.injectedRatios : []
         const mean = meanOf(judged)
         const lowSample = judged.length < MIN_ROUTE_SAMPLES
         models.push({
           route: group.route,
-          sessions: group.sessions,
-          injectedSessions: group.injectedSessions,
-          segments: group.segments,
+          sessions: group.sessions.size,
+          blocks: group.blocks,
+          injectedBlocks: group.injectedBlocks,
+          // 块级均值；单位是「一段 reasoning」
           meanChineseRatio: mean,
-          // 样本不足时不给结论，避免凭 1–2 个会话拉黑一个模型
-          conclusive: !lowSample,
+          // 全部块（含未注入）的均值，仅作对照
+          meanAllBlocks: meanOf(group.allRatios),
+          conclusive: hasInjected && !lowSample,
+          // null = 无法判定（没有注入在场样本，或样本不足）
           follows: mean === null ? null : mean >= threshold,
         })
       }
@@ -432,11 +480,18 @@ export function apply(ctx, rawConfig = {}) {
         return a.meanChineseRatio - b.meanChineseRatio
       })
 
-      // 拉黑候选：样本充足、注入确实在场、会话均值仍低于阈值。
+      // 拉黑候选：注入在场、样本充足、块级均值仍低于阈值。
       // 只列出来供人工确认，不自动改配置——模型 id 会改名，自动写入会静默失效。
       const blacklistCandidates = models
-        .filter((m) => m.conclusive && m.injectedSessions > 0 && m.follows === false)
+        .filter((m) => m.conclusive && m.follows === false)
         .map((m) => m.route)
+
+      // 配置里的黑名单规则本次是否出现过（只报「未见」，不断言失效）。
+      const seenRoutes = new Set(models.map((m) => m.route))
+      const blacklistSeen = blacklist.map((rule) => ({
+        rule,
+        seenInSample: [...seenRoutes].some((r) => r === rule || r.endsWith(`/${rule}`)),
+      }))
 
       let logWritten = 0
       let logError = null
@@ -448,18 +503,16 @@ export function apply(ctx, rawConfig = {}) {
           sessionId: entry.sessionId,
           provider: entry.provider,
           model: entry.model,
+          routes: entry.routes,
+          segments: entry.segments,
+          // 会话内部全文加权（供对照），判定请看 tools/model-census 的块级均值
           chars: entry.chars,
           cjk: entry.cjk,
           coverage: entry.coverage,
           hanChars: entry.hanChars,
           englishChars: entry.englishChars,
           identifierChars: entry.identifierChars,
-          englishSegments: entry.englishSegments,
           chineseRatio: entry.chineseRatio,
-          englishSentenceRatio: entry.englishSentenceRatio,
-          identifierRatio: entry.identifierRatio,
-          failed: entry.failed,
-          segments: entry.segments,
         }))
         try {
           logWritten = await appendJsonLines(lines, logFile)
@@ -469,10 +522,10 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       const parts = [
-        `扫描 ${list.length} 个会话：${withThinking.length} 个有 thinking 内容`,
-        `中文占比 ${overallChineseRatio === null ? 'n/a' : overallChineseRatio.toFixed(4)}（阈值 ${threshold}）`,
-        `标识符占比 ${overallIdentifierRatio === null ? 'n/a' : overallIdentifierRatio.toFixed(4)}`,
-        `${models.length} 条模型路由，其中 ${models.filter((m) => m.conclusive && m.follows === true).length} 条遵循、${models.filter((m) => m.conclusive && m.follows === false).length} 条不遵循、${models.filter((m) => !m.conclusive).length} 条样本不足`,
+        `扫描 ${list.length} 个会话：${withThinking.length} 个有 thinking 内容，共 ${totalBlocks} 段 reasoning`,
+        `块级均值 ${overallBlockMean === null ? 'n/a' : overallBlockMean.toFixed(4)}（判定单位，阈值 ${threshold}）`,
+        `全文加权 ${overallChineseRatio === null ? 'n/a' : overallChineseRatio.toFixed(4)}（仅对照），标识符 ${overallIdentifierRatio === null ? 'n/a' : overallIdentifierRatio.toFixed(4)}`,
+        `${models.length} 条路由：${models.filter((m) => m.conclusive && m.follows === true).length} 遵循 / ${models.filter((m) => m.conclusive && m.follows === false).length} 不遵循 / ${models.filter((m) => !m.conclusive).length} 无法判定`,
       ]
       if (blacklistCandidates.length > 0) {
         parts.push(`拉黑候选 ${blacklistCandidates.length} 条：${blacklistCandidates.join(', ')}`)
@@ -505,11 +558,14 @@ export function apply(ctx, rawConfig = {}) {
         overallChineseRatio,
         overallEnglishSentenceRatio,
         overallIdentifierRatio,
-        failedSessions: failedSessions.length,
+        // 判定单位：典型一段思考（块级均值），判遵循度看这个
+        totalBlocks,
+        overallBlockMean,
+        judgmentUnit: 'reasoning-block-mean',
         routeCount: models.length,
-        // 会话均值口径的模型级结论：判定遵循度看这里，不要看 overall*
         models,
         blacklistCandidates,
+        blacklistSeen,
         minRouteSamples: MIN_ROUTE_SAMPLES,
         sessions,
         injection: {

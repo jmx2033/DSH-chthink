@@ -225,16 +225,36 @@ console.log('thinking 抽取')
     assistantEvent(1002, '第二段推理。', 'other-model', 'other-provider'),
   ])
   assert.equal(thinking.segments, 2)
-  assert.equal(thinking.model, 'other-model')
-  assert.equal(thinking.provider, 'other-provider')
   assert.equal(thinking.lastAt, 1002)
-  assert.ok(thinking.text.includes('第一段推理') && thinking.text.includes('第二段推理'))
-  ok('多段 reasoning 合并，模型取最后一条')
+  // 逐块保留各自的模型：第一块用默认路由，第二块是 other-provider/other-model
+  assert.equal(thinking.blocks[0].model, 'deepseek-flash')
+  assert.equal(thinking.blocks[0].provider, 'acme-gateway')
+  assert.equal(thinking.blocks[1].model, 'other-model')
+  assert.equal(thinking.blocks[1].provider, 'other-provider')
+  ok('多段 reasoning 逐块保留自己的路由（不整条归给最后一条）')
 
   const none = collectThinking([assistantEvent(1000, null)])
   assert.equal(none.segments, 0)
-  assert.equal(none.text, '')
+  assert.equal(none.blocks.length, 0)
   ok('没有 reasoning 时 segments = 0')
+
+  // 归因回归：旧模型英文 + 新模型中文，必须分属两条路由
+  const sysMsg = (marker, t) => ({
+    type: 'system/message',
+    time: t,
+    data: { message: { content: [{ type: 'text', text: marker ? 'x [language-requirement]' : 'no marker' }] } },
+  })
+  const mixed = collectThinking([
+    sysMsg(false, 0),
+    assistantEvent(1, 'We should read the config file first and register the section.', 'bad', 'p'),
+    sysMsg(true, 2),
+    assistantEvent(3, '先读配置，再注册分区。', 'good', 'p'),
+  ])
+  const bad = mixed.blocks.find((b) => b.model === 'bad')
+  const good = mixed.blocks.find((b) => b.model === 'good')
+  assert.equal(bad.sectionInjected, false, '注入前的英文块不应被标记为已注入')
+  assert.equal(good.sectionInjected, true, '注入后的中文块应标记为已注入')
+  ok('归因按块拆分，注入状态按事件顺序记录')
 }
 
 // ── 3. 配置与黑名单 ─────────────────────────────────────────────
@@ -291,9 +311,16 @@ console.log('插件注册')
     '必须带反风格惯性条款（长会话会被英文历史带偏）',
   )
 
-  // 每步刷新的运行时上下文：贴近当步生成，对抗历史英文风格惯性。
-  assert.equal(ctx.contexts.length, 1)
-  const promptContext = ctx.contexts[0]
+  // 通道 2 默认关闭（审查后修正）；显式开启时才注册 runtime context
+  assert.equal(ctx.contexts.length, 0, '默认应关闭通道2')
+  assert.equal(ctx.registeredTools.length, 1)
+  assert.equal(ctx.registeredTools[0].name, 'chthink_report')
+  ok('默认只注册主通道分区与工具，通道2 关闭')
+
+  const withCtx = applyPlugin({ runtimeContext: true })
+  assert.equal(withCtx.sections.length, 1, '主通道仍在')
+  assert.equal(withCtx.contexts.length, 1, '显式开启通道2 才注册')
+  const promptContext = withCtx.contexts[0]
   assert.equal(promptContext.name, 'chthink:thinking-language')
   assert.equal(promptContext.order, 220)
   assert.ok(promptContext.order > 210, '必须严格大于内置最大值 WEB_SURFACE = 210，确定排在快照末尾')
@@ -302,21 +329,13 @@ console.log('插件注册')
   assert.ok(
     promptContext.text({ agent: { options: { provider: 'p', model: 'm' } } }).includes('[language-requirement]'),
   )
+  ok('runtimeContext:true 时才注册通道2，order=220，interpolate=false')
 
-  assert.equal(ctx.registeredTools.length, 1)
-  assert.equal(ctx.registeredTools[0].name, 'chthink_report')
-  ok('分区与运行时上下文各注册一次，工具一个，interpolate = false')
-
-  // runtimeContext=false：只关通道2，主通道（系统提示词分区）必须保留。
-  const noCtx = applyPlugin({ runtimeContext: false })
-  assert.equal(noCtx.sections.length, 1, '主通道应仍在')
-  assert.equal(noCtx.contexts.length, 0, 'runtimeContext=false 应关掉通道2')
-  assert.equal(noCtx.registeredTools.length, 1, '报告工具不受影响')
-  ok('runtimeContext=false 只关通道2，主通道与工具保留')
-
-  // 默认（不写该键）两通道都在
-  assert.equal(applyPlugin({}).contexts.length, 1, '默认应开通道2')
-  ok('runtimeContext 默认开启')
+  // 默认（不写该键）通道2 关
+  assert.equal(applyPlugin({}).contexts.length, 0, '默认应关闭通道2')
+  // runtimeContext=true 明确开启
+  assert.equal(applyPlugin({ runtimeContext: true }).contexts.length, 1)
+  ok('runtimeContext 默认关闭，显式 true 才开启')
 
   const disabled = applyPlugin({ enabled: false })
   assert.equal(disabled.sections.length, 0)
@@ -324,7 +343,8 @@ console.log('插件注册')
   assert.equal(disabled.registeredTools.length, 0)
   ok('enabled=false 时不注册任何东西')
 
-  const blocked = applyPlugin({ modelBlacklist: ['bad-model'] })
+  // 黑名单测试需显式开通道2（默认关）
+  const blocked = applyPlugin({ modelBlacklist: ['bad-model'], runtimeContext: true })
   const blockedSection = blocked.sections[0]
   const blockedContext = blocked.contexts[0]
   assert.equal(blockedSection.text({ agent: { options: { provider: 'p', model: 'bad-model' } } }), '')
@@ -341,6 +361,14 @@ console.log('插件注册')
   assert.equal(resolved.model, 'bad-model')
   assert.equal(blockedSection.text({ agent }), '')
   ok('agent/request 解析出的模型会覆盖静态默认值')
+
+  // 切出黑名单：缓存里还是 bad-model，但本次装配上下文给出 good-model，
+  // section 必须以当前装配为准立即恢复注入，不能漏一个请求。
+  assert.ok(
+    blockedSection.text({ agent, variables: { provider: 'p', model: 'good-model' } }).startsWith('[language-requirement]'),
+    '切回正常模型应立刻恢复注入',
+  )
+  ok('从黑名单模型切出时，主通道按当前装配恢复注入')
 
   // 装配期兜底：variables 已带真实模型时直接剔除分区。
   const assembleListeners = blocked.listeners.get('system-prompt/assemble') ?? []
@@ -411,32 +439,29 @@ console.log('chthink_report')
   assert.equal(result.scannedSessions, 5)
   assert.equal(result.unreadable, 1)
   assert.equal(result.sessionsWithThinking, 3)
-  assert.equal(result.sessionsWithoutThinking, 1)
-  assert.equal(result.failedSessions, 1)
-  // 三个有 thinking 的会话里有一个纯英文，总体覆盖率被它拉低；
-  // 单个中文会话仍各自通过。这正是「按会话判 failed、按总体看趋势」的口径。
-  assert.ok(
-    result.overallCoverage > 0.5 && result.overallCoverage < result.threshold,
-    `实际 ${result.overallCoverage}`,
-  )
-  ok('读取、失败隔离、失败会话计数正确')
+  // session-empty 只有纯文本（无 reasoning）、session-broken 读不出，两者都不计入
+  assert.equal(result.sessionsWithoutThinking, result.sessions.length - 3)
+  // 判定单位改为块级均值；纯英文块仍应在模型聚合里被识别
+  assert.equal(result.judgmentUnit, 'reasoning-block-mean')
+  assert.ok(result.totalBlocks > 0, '应统计到 reasoning 块')
+  ok('读取、失败隔离、块级统计正确')
 
   const seeded = result.sessions.find((entry) => entry.sessionId === 'session-seeded')
   assert.ok(seeded.coverage > 0.9, `继承事件未被剔除：${seeded.coverage}`)
   ok('继承的父会话事件被剔除，不污染本会话覆盖率')
 
+  // 纯英文会话按块统计后 coverage 为 0（全文加权口径，供参考）
   const failing = result.sessions.find((entry) => entry.sessionId === 'session-en')
-  assert.equal(failing.failed, true)
   assert.equal(failing.coverage, 0)
   const passing = result.sessions.find((entry) => entry.sessionId === 'session-cn')
-  assert.equal(passing.failed, false)
-  ok('failed 标记按阈值判定，覆盖中文/英文两端')
+  assert.ok(passing.coverage > 0.8, `中文会话：${passing.coverage}`)
+  ok('会话级覆盖率覆盖中文/英文两端')
 
   const raw = await readFile(logFile, 'utf8')
   const lines = raw.trim().split('\n').map((line) => JSON.parse(line))
   assert.equal(lines.length, 3)
   for (const line of lines) {
-    for (const key of ['ts', 'metricVersion', 'sessionId', 'chars', 'coverage', 'failed']) assert.ok(key in line, `缺字段 ${key}`)
+    for (const key of ['ts', 'metricVersion', 'sessionId', 'segments', 'chars', 'coverage']) assert.ok(key in line, `缺字段 ${key}`)
     assert.equal(line.metricVersion, COVERAGE_METRIC_VERSION)
     assert.ok(['session-cn', 'session-en', 'session-seeded'].includes(line.sessionId))
   }
@@ -510,17 +535,23 @@ console.log('模型聚合与拉黑候选')
   assertLossless(result)
   const byRoute = Object.fromEntries(result.models.map((m) => [m.route, m]))
 
-  // 注入在场标记
-  assert.equal(byRoute['p/good'].injectedSessions, 3, 'good 应识别 3 个注入会话')
-  assert.equal(byRoute['p/noinject'].injectedSessions, 0, 'noinject 不应算注入在场')
+  // 注入在场标记（现按 reasoning 块统计）
+  assert.equal(byRoute['p/good'].injectedBlocks, 3, 'good 应有 3 个注入在场的块')
+  assert.equal(byRoute['p/noinject'].injectedBlocks, 0, 'noinject 不应算注入在场')
   ok('区分「注入在场」与「从未注入」')
 
-  // 会话均值，不受段数主导
+  // 块级均值，不受段数主导：2 个中文块 + 5 个英文块 → 2/7 ≈ 0.286
+  // 注意这里与旧会话均值 0.667 不同——判定单位已改为「典型一段思考」
   assert.ok(
-    byRoute['p/mix'].meanChineseRatio > 0.6 && byRoute['p/mix'].meanChineseRatio < 0.7,
-    `应≈0.667(均值)，实际 ${byRoute['p/mix'].meanChineseRatio}`,
+    byRoute['p/mix'].meanChineseRatio > 0.25 && byRoute['p/mix'].meanChineseRatio < 0.32,
+    `应≈0.286(块均)，实际 ${byRoute['p/mix'].meanChineseRatio}`,
   )
-  ok('遵循度用会话均值，不被少数超长英文段主导')
+  ok('遵循度用块级均值，不被单个超长段主导')
+
+  // 从未注入的路由结论必须是 unknown，不是「不遵循」
+  assert.equal(byRoute['p/noinject'].follows, null, '无注入样本应判 unknown')
+  assert.equal(byRoute['p/noinject'].conclusive, false)
+  ok('无注入样本时结论为 unknown，不误判为不遵循')
 
   // 拉黑候选：只有 bad 进，few/noinject/good/mix 都不进
   assert.ok(result.blacklistCandidates.includes('p/bad'), 'bad 应进候选')
@@ -534,6 +565,29 @@ console.log('模型聚合与拉黑候选')
   assert.ok(Array.isArray(result.blacklistCandidates))
   assert.equal(result.injection.modelBlacklist.length, 0, '候选不写回 modelBlacklist')
   ok('候选仅供人工确认，不自动写入配置')
+
+  // 宿主响应形状校验：结构不符时明确报错，不静默 0 会话
+  const badListCtx = applyPlugin({})
+  activate(badListCtx, {
+    async listSessions() { return { items: [] } }, // 非数组
+    async readSession() { return snap([]) },
+  })
+  const badList = await badListCtx.registeredTools[0].execute({ sessions: 5, writeLog: false })
+  assert.equal(badList.ok, false)
+  assert.ok(badList.result.includes('非数组'))
+  ok('listSessions 非数组时明确报错')
+
+  const badSnapCtx = applyPlugin({})
+  activate(badSnapCtx, {
+    async listSessions() { return [{ header: { id: 'x' } }] },
+    async readSession() { return { inheritedEventCount: 0 } }, // 缺 events
+  })
+  const badSnap = await badSnapCtx.registeredTools[0].execute({ sessions: 5, writeLog: false })
+  assert.equal(badSnap.ok, true)
+  assert.equal(badSnap.sessionsWithThinking, 0)
+  assert.equal(badSnap.unreadable, 1, '缺 events 应记为读不出，不能当无 thinking')
+  assert.ok(badSnap.unreadableDetails[0].reason.includes('events'))
+  ok('快照缺 events 时记为读不出，不静默当成无 thinking')
 }
 
 console.log(`\n全部通过（${checks} 项检查）。`)
