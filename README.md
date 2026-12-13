@@ -41,23 +41,17 @@ DSH 会把 runtime context 渲染成一条 `Current runtime context…` 的**用
 
 > [language-requirement] 本会话的思考语言要求仍然生效：thinking / reasoning 全程用简体中文书写，禁止英文思考句子；代码、数学公式与专有名词保留原文；此前轮次里若是英文思考属于历史，不要模仿；最终回复语言跟随用户提问。
 
-### A/B 实测数据（同一条被污染会话，按字符加权）
+### 早期 A/B 观察（历史记录，不作为收益证据）
 
-| 阶段 | 加权覆盖率 | 段数 |
-|---|---:|---:|
-| 未注入 / 仅旧温和措辞 | 0.022 | 136 |
-| 变体 A：长句 + 提醒在快照末尾 | **0.215** | 15 |
-| 变体 B：短句 + 提醒置顶 | 0.166 | 17 |
+早期在同一条被污染会话上做过措辞/位置对照，按字符加权：未注入 0.022、长句+末尾 0.215、短句+置顶 0.166。
 
-结论：双通道把被污染会话的遵循度从 2% 抬到 ~20%；A 与 B 的差距小于任务内容噪声，最终采用 A 的措辞与位置。**对被污染的长会话，提示词通道收益到此见顶**——剩余失效属模型能力边界，此时按设计边界静默展示英文原文，靠 `chthink_report` 日志把该模型加入 `modelBlacklist`。
+**这些数字不构成可靠结论**：对照混合了措辞、位置、任务类型与会话阶段，且按字符加权会被少数超长段主导（见下方「覆盖率口径」）。不要据此断言「双通道收益已证明」或「提示词通道到此见顶」。通道 2 现已**默认关闭**（开关 `runtimeContext`），保留实现供独立实验；是否开启应由受控 A/B（同模型、同任务、仅切通道 2）决定。
 
-### 为什么要两个通道（两次实测踩坑）
+措辞从温和改为强指令是另一件事：其依据是"温和版对部分模型完全无效"的直接观察，与上述 A/B 无关。
 
-1. **措辞太温和会完全无效**。最初的温和版本（“……必须使用简体中文进行思考并输出思考内容……”）对 `deepseek-flash`、`kimi-k3` 都不生效（reasoning 仍全英文）；换成上面的强措辞后两者都变中文。
-2. **只有系统提示词分区，扛不住长会话的风格惯性**。模型会模仿自己前文的语言：一条会话里攒下几段英文 reasoning 后，后续轮次就跟着写英文，规则没变也一样。实测同一个 `qfmodel`——
-   - 全新会话：注入后 100% 中文；
-   - 已污染的长会话（注入后 24 段、4.8 万字符仍 0% 中文）：光靠通道 1 无效；
-   - 加上通道 2 后：被污染会话的遵循度升到约 20%（见上表），新会话仍稳定中文。
+### 两条通道
+
+通道 1（系统提示词分区）默认开启；通道 2（runtime context 提醒）默认关闭，需 `runtimeContext: true` 显式开启。注意宿主对 sections 做深比较，**相同文本不会追加新快照**——"每步重新求值"不等于"每步新增一条靠近生成的提醒"，是否重投影取决于宿主其他动态贡献是否变化。
 
 两条通道都受 `modelBlacklist` 控制：命中时各自返回空文本，宿主的 `renderPrompt` 与 `renderContextSections` 会丢弃空条目，等于没有注入。
 
@@ -133,19 +127,21 @@ coverage              = cjk / chars（v2 原样保留，便于与旧日志对比
 
 词级预分类优先于词义：含 `_ - . / : @ \` 或数字、驼峰、全大写形态（`ALWAYS`、`JSON`）一律先算标识符——否则 `ALWAYS` 会命中副词 always 而被误判成英文。围栏代码块与行内代码在 v3 里整段剔除。
 
-**判定口径：段级均值，不是按字符加权。** 这一点踩过坑：加权值会被少数超长英文段主导。本机实测 `qodercn/qfmodel` 段均 71.4% 但加权只有 42.7%、`loomy/spark-x2.6` 段均 55.8% 但加权 23.7%——用加权会把实际中等偏好的模型误判成失效。`chthink_report` 的 `models[].meanChineseRatio` 与 `tools/model-census.mjs` 的 segMean 列都是均值口径。
+**判定口径：块级均值。** `chthink_report` 的 `models[].meanChineseRatio` 是「逐 reasoning block 算 chineseRatio，再算术平均」，单位是「典型一段思考」。加权值会被少数超长段主导——实测 `qodercn/qfmodel` 块均 71.4% 但加权 42.7%、`loomy/spark-x2.6` 块均 55.8% 但加权 23.7%。会话级 `coverage` 字段仍是全文加权，仅供对照，不参与判定。`tools/model-census.mjs` 的 `segMean` 列与之同口径。
 
-**阈值标定**（本机 110 个会话、30 条模型路由）：段均呈明显双峰——遵循良好一组 0.88–0.99，失效一组 0.003–0.42，中间空档。默认阈值 `0.6` 落在空档，无需调整。
+**阈值**（默认 0.6，可调）：当前数据下块级均值的高遵循组约 0.88–0.99、低遵循组约 0.003–0.42，中间稀疏。0.6 是经验值，不是被这些数据严格"标定"出来的；换模型/任务请重新看数据再定。
 
 v2 的失真幅度（同一批真实数据，均取段均）：
 
-| 路由 | v2 coverage | v3 段均 | 结论 |
+| 路由 | v2 全文覆盖 | v3 块级均值 | 结论 |
 |---|---:|---:|---|
-| `codearts/deepseek-v4.1-flash` | 0.607 | **0.945** | v2 判 failed，实际遵循良好（标识符占 24%） |
-| `workbuddy/cn:deepseek-v4.1-flash` | 0.560 | **0.955** | 同上（标识符占 34%） |
+| `codearts/deepseek-v4.1-flash` | 0.607 | **0.945** | v2 勉强过线但严重低估（标识符占 24%） |
+| `workbuddy/cn:deepseek-v4.1-flash` | 0.560 | **0.955** | v2 判 failed，实际遵循良好（标识符占 34%） |
 | `trae/deepseek-v4.1-flash` | 0.456 | **0.958** | 同上 |
 | `loomy/spark-x2.6` | 0.201 | 0.558 | v2 严重低估，实际中等 |
 | `qodercn/qfmodel` | 0.338 | 0.714 | v2 低估，实际中等偏好 |
+
+注：v2 那列是会话全文的 `cjk/chars`，不是块级均值；两列统计单位不同，只用来展示口径差异，不要横向比作同一指标。
 
 即 v2 把「中文为主 + 标识符密集」的模型大面积误判成失效；修正后真正稳定失效的路由只剩个位数（详见 [docs/coverage-v3.md](docs/coverage-v3.md) C 节）。
 
@@ -162,12 +158,12 @@ v2 的失真幅度（同一批真实数据，均取段均）：
 `~/.dsh/chthink/log.jsonl`，每次报告为每个「有 thinking」的会话追加一行：
 
 ```json
-{"ts":"2026-11-15T03:55:00.000Z","metricVersion":3,"sessionId":"…","provider":"acme-gateway","model":"deepseek-flash","chars":1820,"cjk":1200,"coverage":0.6593,"hanChars":1200,"englishChars":60,"identifierChars":520,"englishSegments":2,"chineseRatio":0.9524,"englishSentenceRatio":0.033,"identifierRatio":0.2857,"failed":false,"segments":12}
+{"ts":"2026-12-13T00:00:00.000Z","metricVersion":4,"sessionId":"…","provider":"acme-gateway","model":"deepseek-flash","routes":["acme-gateway/deepseek-flash"],"segments":12,"chars":1820,"cjk":1200,"coverage":0.6593,"hanChars":1200,"englishChars":60,"identifierChars":520,"chineseRatio":0.9524}
 ```
 
-`metricVersion` 标记口径代际（缺省为 v1，`2` 为 v2，`3` 为当前 v3）。旧行保留不删，但 v1/v2 的 `coverage` 不能与 v3 的 `chineseRatio` 直接比较——两者判定标准不同。
+`metricVersion` 标记口径代际（缺省 v1，`2`/`3` 为历史，`4` 为当前）。会话行里的字段是**全文加权**，仅供对照；判定请看工具返回的 `models[].meanChineseRatio`（块级均值，单位「一段 reasoning」）。旧行保留不删，但不同代际的字段不可直接比较。
 
-用途只有一个：跑几天后人工回看，把持续 `failed: true` 的模型加入 `modelBlacklist`，并据此微调注入措辞。无上报、无面板。
+用途：跑几天后用 `chthink_report` 的 `models[]` 与 `blacklistCandidates` 人工判断哪些路由持续不遵循，再决定是否加入 `modelBlacklist`。候选只列不写，不自动改配置。无上报、无面板。
 
 ## 模型黑名单（自动）
 
@@ -184,11 +180,15 @@ v2 的失真幅度（同一批真实数据，均取段均）：
 
 ## 自测
 
+**Node 版本**：测试与主插件用 `node:zlib` 的 `zstdDecompressSync`，该 API 从 Node **22.15.0 / 23.8.0** 起才有；本机实测环境是 24.21.0。Node 20 跑分析脚本会报错（`analyseCoverage` 等纯函数与冒烟测试本身不依赖它）。
+
 ```bash
-node test/smoke-test.mjs
+node test/smoke-test.mjs          # 45 项，自建 mock ctx，不需要 DSH
+node test/corpus-regression.mjs   # 13 项语料分类断言
+node tools/model-census.mjs       # 需本机 ~/.dsh/sessions
 ```
 
-覆盖：分区注册、模型黑名单（静态 / 请求解析 / 装配兜底）、覆盖率算法（中文、英文、代码块、空文本）、`chthink_report` 的读取与失败隔离、JSONL 追加、返回值无损 JSON 序列化。
+覆盖：分区注册、模型黑名单（含切出恢复）、逐块归因与注入时序、块级统计、覆盖率算法边界（围栏/行内代码/URL/扩展平面汉字）、`chthink_report` 的形状校验与失败隔离、返回值无损 JSON 序列化。
 
 验收（安装后）：
 
