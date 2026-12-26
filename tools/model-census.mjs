@@ -11,10 +11,9 @@ import { zstdDecompressSync } from 'node:zlib'
 import { homedir } from 'node:os'
 import path from 'node:path'
 
-import { analyseCoverage } from '../lib/coverage.js'
+import { analyseCoverage, collectThinking } from '../lib/coverage.js'
 
 const ROOT = process.argv[2] ?? path.join(homedir(), '.dsh', 'sessions')
-const MARKER = '[language-requirement]'
 
 const HAN = /\p{Script=Han}/u
 const LATIN = /\p{L}/u
@@ -80,76 +79,67 @@ for (const file of files) {
   if (events.length === 0) continue
   sessionsScanned += 1
 
-  // 注入在场判定：每条 system/message 是否含 marker；取「最近一次装配」的状态。
-  // 同时记录时间点，用于判断某段 reasoning 之前注入是否已存在。
-  const injectedAt = []
-  for (const ev of events) {
-    if (ev.type !== 'system/message') continue
-    const text = JSON.stringify(ev)
-    if (text.includes(MARKER)) injectedAt.push(ev.time)
-  }
-  const firstInject = injectedAt.length ? Math.min(...injectedAt) : Infinity
-  const lastInject = injectedAt.length ? Math.max(...injectedAt) : 0
+  // 与报告工具共用同一套逐块归因与注入时序判定（collectThinking），
+  // 保证 census 和 chthink_report 在同一批数据上不会给出相反结论。
+  // collectThinking 已按事件顺序处理增量 source.sections：增量消息未提及本分区时
+  // 保持原注入状态，不会把「没重写」误判成「注入关闭」。
+  const { blocks } = collectThinking(events)
 
-  for (const ev of events) {
-    if (ev.type !== 'assistant/message') continue
-    const msg = ev.data?.message ?? {}
-    const provider = typeof msg.source?.provider === 'string' ? msg.source.provider : '(unknown)'
-    const model = typeof msg.source?.model === 'string' ? msg.source.model : '(unknown)'
+  for (const b of blocks) {
+    if (!b.model) continue
+    const s = analyseCoverage(b.text)
+    if (s.chars < 10) continue
+    const provider = b.provider ?? '(unknown)'
+    const model = b.model
     const key = `${provider}/${model}`
-    for (const b of msg.content ?? []) {
-      if (b?.type !== 'reasoning' || !b.text || !b.text.trim()) continue
-      const s = analyseCoverage(b.text)
-      if (s.chars < 10) continue
-      const rec = models.get(key) ?? {
-        segments: 0,
-        chars: 0,
-        cjk: 0,
-        han: 0,
-        eng: 0,
-        ident: 0,
-        sessions: new Set(),
-        ratios: [],
-        injectedRatios: [],
-        withInject: 0,
-        withoutInject: 0,
-        charsWithInject: 0,
-        cjkWithInject: 0,
-        hanWithInject: 0,
-        engWithInject: 0,
-        charsWithout: 0,
-        cjkWithout: 0,
-        lastAt: 0,
-        everInjected: false,
-      }
-      rec.segments += 1
-      rec.chars += s.chars
-      rec.cjk += s.cjk
-      rec.han += s.hanChars
-      rec.eng += s.englishChars
-      rec.ident += s.identifierChars
-      if (s.chineseRatio !== null) {
-        rec.ratios.push(s.chineseRatio)
-        if (ev.time >= firstInject) rec.injectedRatios.push(s.chineseRatio)
-      }
-      rec.sessions.add(path.basename(path.dirname(file)))
-      rec.lastAt = Math.max(rec.lastAt, ev.time ?? 0)
-      // 该段生成时，注入是否已在场（本会话曾装配出含 marker 的提示词，且时间上早于本段）
-      const present = ev.time >= firstInject
-      if (present) {
-        rec.withInject += 1
-        rec.charsWithInject += s.chars
-        rec.cjkWithInject += s.cjk
-        rec.hanWithInject += s.hanChars
-        rec.engWithInject += s.englishChars
-        rec.everInjected = true
-      } else {
-        rec.withoutInject += 1
-        rec.charsWithout += s.chars
-        rec.cjkWithout += s.cjk
-      }
-      models.set(key, rec)
+    const present = b.sectionInjected || b.contextInjected
+
+    const rec = models.get(key) ?? {
+      segments: 0,
+      chars: 0,
+      cjk: 0,
+      han: 0,
+      eng: 0,
+      ident: 0,
+      sessions: new Set(),
+      ratios: [],
+      injectedRatios: [],
+      withInject: 0,
+      withoutInject: 0,
+      charsWithInject: 0,
+      cjkWithInject: 0,
+      hanWithInject: 0,
+      engWithInject: 0,
+      charsWithout: 0,
+      cjkWithout: 0,
+      lastAt: 0,
+      everInjected: false,
     }
+    rec.segments += 1
+    rec.chars += s.chars
+    rec.cjk += s.cjk
+    rec.han += s.hanChars
+    rec.eng += s.englishChars
+    rec.ident += s.identifierChars
+    if (s.chineseRatio !== null) {
+      rec.ratios.push(s.chineseRatio)
+      if (present) rec.injectedRatios.push(s.chineseRatio)
+    }
+    rec.sessions.add(path.basename(path.dirname(file)))
+    rec.lastAt = Math.max(rec.lastAt, b.time ?? 0)
+    if (present) {
+      rec.withInject += 1
+      rec.charsWithInject += s.chars
+      rec.cjkWithInject += s.cjk
+      rec.hanWithInject += s.hanChars
+      rec.engWithInject += s.englishChars
+      rec.everInjected = true
+    } else {
+      rec.withoutInject += 1
+      rec.charsWithout += s.chars
+      rec.cjkWithout += s.cjk
+    }
+    models.set(key, rec)
   }
 }
 

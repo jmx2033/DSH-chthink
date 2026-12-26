@@ -199,14 +199,18 @@ export function apply(ctx, rawConfig = {}) {
     order: SECTION_ORDER,
     // 空字符串会被 renderPrompt 过滤掉，黑名单命中时等于「没有这个分区」。
     //
-    // 路由判定优先级：本次装配上下文的 variables（当前请求真实模型）> routeCache
-    // > Agent.options。不能用「只看旧缓存」的 resolveRoute——那样从黑名单模型切回
-    // 正常模型时，缓存还是旧值，section 会先返回空文本，漏一个请求。
+    // 路由判定优先级：context.modelSelection（agent-loop 装配时传的当前模型选择）
+    // > context.variables（防御性兼容，实际 AssembleContext 不带它）
+    // > routeCache / Agent.options（经 context.agent 解析）。
+    // 注意不能用「只看旧缓存」：从黑名单模型切回正常模型时缓存还是旧值，会漏一个请求。
     text: (context) => {
       const ctxObj = context && typeof context === 'object' ? context : {}
+      const sel = ctxObj.modelSelection
       const vars = ctxObj.variables && typeof ctxObj.variables === 'object' ? ctxObj.variables : {}
       let route = null
-      if (typeof vars.model === 'string' && vars.model) {
+      if (sel && typeof sel === 'object' && typeof sel.model === 'string' && sel.model) {
+        route = { provider: typeof sel.provider === 'string' ? sel.provider : '', model: sel.model }
+      } else if (typeof vars.model === 'string' && vars.model) {
         route = { provider: typeof vars.provider === 'string' ? vars.provider : '', model: vars.model }
       } else {
         route = resolveRoute(ctxObj.agent ?? ctxObj.scope)
@@ -223,7 +227,7 @@ export function apply(ctx, rawConfig = {}) {
   // 不设 required：别的 preset 若显式 suppress 运行时上下文，那是用户的选择，
   // 这里不强行挤进去；此时主通道（系统提示词分区）仍然生效。
   //
-  // runtimeContext=false 可整体关掉本通道（配置项，默认开）。关掉后只剩主通道，
+  // runtimeContext 可开启本通道（配置项，默认关）。关掉后只剩主通道，
   // 用于宿主不再每步重投影、或想省 129 字符/步的场景。
   if (config.runtimeContext) {
     ctx.systemPrompt.context({
@@ -231,9 +235,12 @@ export function apply(ctx, rawConfig = {}) {
       order: CONTEXT_ORDER,
       text: (context) => {
         const ctxObj = context && typeof context === 'object' ? context : {}
+        const sel = ctxObj.modelSelection
         const vars = ctxObj.variables && typeof ctxObj.variables === 'object' ? ctxObj.variables : {}
         let route = null
-        if (typeof vars.model === 'string' && vars.model) {
+        if (sel && typeof sel === 'object' && typeof sel.model === 'string' && sel.model) {
+          route = { provider: typeof sel.provider === 'string' ? sel.provider : '', model: sel.model }
+        } else if (typeof vars.model === 'string' && vars.model) {
           route = { provider: typeof vars.provider === 'string' ? vars.provider : '', model: vars.model }
         } else {
           route = resolveRoute(ctxObj.agent ?? ctxObj.scope)

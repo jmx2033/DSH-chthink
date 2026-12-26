@@ -257,6 +257,61 @@ console.log('thinking 抽取')
   ok('归因按块拆分，注入状态按事件顺序记录')
 }
 
+// ── 2b. DSH 0.2.2 增量 system/message 与 runtime-context 识别 ──────
+console.log('0.2.2 增量注入状态跟踪')
+{
+  const S = 'chthink:thinking-language'
+  // 构造带 source.sections 的 system/message：entries 为 [{name, text?, state?}]
+  const incSys = (time, entries, { reset = false } = {}) => {
+    const content = []
+    const sections = []
+    for (const e of entries) {
+      if (e.state === 'retired') {
+        content.push({ type: 'text', text: `The earlier instructions from ${e.name} no longer apply.` })
+        sections.push({ name: e.name, state: 'retired', noticeIndex: content.length - 1 })
+      } else {
+        content.push({ type: 'text', text: e.text })
+        sections.push({ name: e.name, order: 10300, state: 'active', contentIndex: content.length - 1 })
+      }
+    }
+    return { type: 'system/message', time, data: { message: { role: 'system', content, source: { kind: 'system-prompt', sections, ...(reset ? { reset: true } : {}) } } } }
+  }
+
+  const events = [
+    incSys(1, [{ name: S, text: '[language-requirement] 用中文思考' }, { name: 'other', text: '别的提示' }]),
+    assistantEvent(2, '注入后的中文推理内容确认无问题。'),
+    // 增量：只写别的分区，本插件分区没变化 → 应保持注入在场
+    incSys(3, [{ name: 'other', text: '别的提示更新了' }]),
+    assistantEvent(4, '增量之后的推理仍然算注入在场。'),
+    // 本分区被置空（黑名单命中）→ 退出在场
+    incSys(5, [{ name: S, text: '' }]),
+    assistantEvent(6, '分区置空后的推理不应算注入在场。'),
+    // 重新注入，再被 retired
+    incSys(7, [{ name: S, text: '[language-requirement] 用中文思考' }]),
+    incSys(8, [{ name: S, state: 'retired' }]),
+    assistantEvent(9, '分区退役后的推理不应算注入在场。'),
+    // reset 重建但不含本插件 → 不在场；随后再写入 → 在场
+    incSys(10, [{ name: 'other', text: '重建' }], { reset: true }),
+    assistantEvent(11, '重建不含本插件时的推理不算注入在场。'),
+    incSys(12, [{ name: S, text: '[language-requirement] 用中文思考' }]),
+    assistantEvent(13, '重新写入后的推理恢复注入在场。'),
+  ]
+  const r = collectThinking(events)
+  const flags = r.blocks.map((b) => b.sectionInjected)
+  assert.deepEqual(flags, [true, true, false, false, false, true])
+  ok('增量写入未提及本分区→保持原状态；置空/retired/reset→正确退出；再写入→恢复')
+
+  // runtime context：0.2.2 文本包在 <system-reminder> 里，靠 source.kind 识别
+  const rt = (time, hasMarker) => ({
+    type: 'user/message',
+    time,
+    data: { content: [{ type: 'text', text: `<system-reminder>\nCurrent working directory: "D:/x".\n${hasMarker ? '[language-requirement] 思考用中文' : ''}\n</system-reminder>` }], source: { kind: 'runtime-context' } },
+  })
+  const r2 = collectThinking([rt(1, true), assistantEvent(2, '通道二在场时的推理内容。'), rt(3, false), assistantEvent(4, '通道二关闭后的推理内容。')])
+  assert.deepEqual(r2.blocks.map((b) => b.contextInjected), [true, false])
+  ok('runtime context 以 source.kind 识别（兼容 <system-reminder> 包裹格式）')
+}
+
 // ── 3. 配置与黑名单 ─────────────────────────────────────────────
 console.log('配置与黑名单')
 {
@@ -369,6 +424,15 @@ console.log('插件注册')
     '切回正常模型应立刻恢复注入',
   )
   ok('从黑名单模型切出时，主通道按当前装配恢复注入')
+
+  // 0.2.2 适配：AssembleContext 里没有 variables，agent-loop 传的是 modelSelection。
+  // section.text 必须认 modelSelection——黑名单模型时返回空文本。
+  assert.equal(
+    blockedSection.text({ agent, modelSelection: { provider: 'p', model: 'bad-model' } }),
+    '',
+    'section.text 应按 context.modelSelection 判定黑名单',
+  )
+  ok('section.text 认 context.modelSelection（DSH 0.2.2 契约）')
 
   // 装配期兜底：variables 已带真实模型时直接剔除分区。
   const assembleListeners = blocked.listeners.get('system-prompt/assemble') ?? []

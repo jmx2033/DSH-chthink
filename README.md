@@ -168,11 +168,25 @@ v2 的失真幅度（同一批真实数据，均取段均）：
 ## 模型黑名单（自动）
 
 - `agent/request` 在每一步解析出真正的 `provider/model`，插件记下该 agent 的路由；
-- `section.text` 命中黑名单时返回空字符串——`renderPrompt` 会丢弃空 section，系统提示词里不留痕迹；
-- `system-prompt/assemble` 再兜一层：装配结果里的 `variables.provider/model` 已命中时直接移除本插件的分区；
+- `section.text` 优先按装配上下文 `context.modelSelection` 判定（DSH 0.2.2 起 `AssembleContext` 没有 `variables`，但有 `modelSelection`），命中黑名单时返回空字符串——`renderPrompt` 会丢弃空 section；
+- `system-prompt/assemble` 再兜一层：装配结果里的 `variables.provider/model` 已命中时直接移除本插件的分区（与上文相互独立，切模型第一步也由这层覆盖）；
 - 静态场景直接用 `Agent.options.provider/model`。
 
-已知边界：装配发生在请求解析之前，所以**刚切换到被拉黑模型的第一步**可能仍注入一次，第二步起稳定跳过。这是事件顺序决定的，不影响正常使用。
+## 宿主版本适配记录
+
+| DSH 版本 | 适配状态 | 说明 |
+|---|---|---|
+| 0.2.1-rc.2 | 已验证（v0.5.0） | 系统提示词每次写全量 `system/message` |
+| 0.2.2-rc.5 | 已适配 | 见下 |
+
+**DSH 0.2.2-rc.5 实测（2026-12-27）核对过的接口与变化：**
+
+- 插件 API 全部仍在且可用：`systemPrompt.section` / `context`、`ctx.on('system-prompt/assemble')`、`ctx.on('agent/request')`、`ctx.tools.register`、`ctx.sessionQuery`（`listSessions`/`readSession`）。内置 `DEPLOYMENT_PERSONA_SUFFIX` 仍是 10200，本插件 `order: 10300` 仍排最后。
+- **`section.text(context)` 的 context 没有 `variables`**：它是 `AssembleContext`（`{ agent, session, scope, signal, modelSelection }`），`variables` 只存在于装配结果 `assembled` 上。旧代码读 `context.variables` 是死分支（黑名单实际一直靠 `system-prompt/assemble` 兜底撑着），现已改读 `context.modelSelection`。
+- **`system/message` 改为增量（SystemAdmission）**：新机制 `source.sections` 只写**发生变化的**分区，未提及的分区保持已提交状态（宿主 `dsh-system-prompt/src/projection.ts` 的 fold 语义）。v0.5.0 的「这条消息含 marker 才算注入」会把增量消息误判成注入关闭（实测某会话被误压到 18/30 块在场，实际 100%）。现在改为按增量状态机跟踪：本分区 `active` 取 `contentIndex` 对应文本，`retired`/被置空/`reset` 则判不在场，**未提及则保持原状态**；无 `source.sections` 的消息按全量文本处理。
+- **runtime context 正文格式变化**：0.2.2 的 runtime-context 消息正文包在 `<system-reminder>` 中，不再以 `Current runtime context` 开头。通道 2 在场检测改为认 `message.source.kind === 'runtime-context'`（保留旧前缀兜底）。
+- **会话磁盘格式 v4**：文件为 `<root>/<cwd编码>/<sessionId>/session.v4.jsonl.zstd`（多帧 zstd）。插件通过宿主 `sessionQuery` 读取不受影响；`tools/model-census.mjs` 已支持 v4 目录并与报告共用 `collectThinking`，两边口径一致。
+- 注：DSH 热重载只会重载入口 `index.js`，`lib/*.js` 子模块走 ESM 缓存——改 `lib/` 后需重启 DSH 才会在插件里生效（`node tools/*.mjs` 直接读磁盘文件，不受此影响）。
 
 ## 与官方 CoT 翻译实验包的关系
 
@@ -183,7 +197,7 @@ v2 的失真幅度（同一批真实数据，均取段均）：
 **Node 版本**：测试与主插件用 `node:zlib` 的 `zstdDecompressSync`，该 API 从 Node **22.15.0 / 23.8.0** 起才有；本机实测环境是 24.21.0。Node 20 跑分析脚本会报错（`analyseCoverage` 等纯函数与冒烟测试本身不依赖它）。
 
 ```bash
-node test/smoke-test.mjs          # 45 项，自建 mock ctx，不需要 DSH
+node test/smoke-test.mjs          # 48 项，自建 mock ctx，不需要 DSH
 node test/corpus-regression.mjs   # 13 项语料分类断言
 node tools/model-census.mjs       # 需本机 ~/.dsh/sessions
 ```
