@@ -257,8 +257,8 @@ console.log('thinking 抽取')
   ok('归因按块拆分，注入状态按事件顺序记录')
 }
 
-// ── 2b. DSH 0.2.2 增量 system/message 与 runtime-context 识别 ──────
-console.log('0.2.2 增量注入状态跟踪')
+// ── 2b. 增量 system/message 与 runtime-context 识别（DSH 0.3.0-rc.5）──────
+console.log('增量注入状态跟踪（DSH 0.3.0-rc.5）')
 {
   const S = 'chthink:thinking-language'
   // 构造带 source.sections 的 system/message：entries 为 [{name, text?, state?}]
@@ -301,7 +301,7 @@ console.log('0.2.2 增量注入状态跟踪')
   assert.deepEqual(flags, [true, true, false, false, false, true])
   ok('增量写入未提及本分区→保持原状态；置空/retired/reset→正确退出；再写入→恢复')
 
-  // runtime context：0.2.2 文本包在 <system-reminder> 里，靠 source.kind 识别
+  // runtime context：新版文本包在 <system-reminder> 里，靠 source.kind 识别
   const rt = (time, hasMarker) => ({
     type: 'user/message',
     time,
@@ -425,14 +425,14 @@ console.log('插件注册')
   )
   ok('从黑名单模型切出时，主通道按当前装配恢复注入')
 
-  // 0.2.2 适配：AssembleContext 里没有 variables，agent-loop 传的是 modelSelection。
+  // 0.3.0-rc.5 适配：AssembleContext 里没有 variables，agent-loop 传的是 modelSelection。
   // section.text 必须认 modelSelection——黑名单模型时返回空文本。
   assert.equal(
     blockedSection.text({ agent, modelSelection: { provider: 'p', model: 'bad-model' } }),
     '',
     'section.text 应按 context.modelSelection 判定黑名单',
   )
-  ok('section.text 认 context.modelSelection（DSH 0.2.2 契约）')
+  ok('section.text 认 context.modelSelection（DSH 0.3.0-rc.5 契约）')
 
   // 装配期兜底：variables 已带真实模型时直接剔除分区。
   const assembleListeners = blocked.listeners.get('system-prompt/assemble') ?? []
